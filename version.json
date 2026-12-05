@@ -1,6 +1,6 @@
 {
-  "versionCode": 25,
-  "versionName": "1.4.6",
-  "apkUrl": "https://raw.githubusercontent.com/Shajidur-Rahman/To_Do_Task_STUDY/main/release/app-release.apk",
-  "releaseNotes": "Chronos HSC v1.4.6: AI Spinner intelligence upgrade — collapses multi-day chains to earliest unfinished slice, fixes duplicate spin telemetry (+1 per lock), hard-excludes skipped slices on Re-Spin, enforces multi-subject cooldown rotation, and prioritizes nearly-finished quick wins & 15m Retention Echoes in Zombie Mode."
+  "versionCode": 26,
+  "versionName": "1.4.7",
+  "apkUrl": "https://github.com/Shajidur-Rahman/To_Do_Task_STUDY/releases/latest/download/app-release.apk",
+  "releaseNotes": "Chronos HSC v1.4.7: ~95% lower Firebase quota usage via content-hashed incremental delta sync (1 tap = 1-2 writes instead of full database re-upload), 0-write startup merge when unchanged, 1.5s rapid-tap debounce, confirmed tombstone tracking, graceful quota backoff, and smoother live PC Web Studio <-> Phone sync."
 }

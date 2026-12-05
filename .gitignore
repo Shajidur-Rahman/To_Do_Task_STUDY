@@ -9,3 +9,12 @@
 .cxx
 local.properties
 app/build
+.firebase/
+web/node_modules/
+web/dist/
+api/node_modules/
+api/.chronos-auth.json
+api/service-account*.json
+.env
+.env.local
+

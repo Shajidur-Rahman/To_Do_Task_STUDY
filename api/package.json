@@ -1,0 +1,14 @@
+{
+  "name": "chronos-hsc-antigravity-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Local CLI and REST API bridge for Chronos HSC Smart Study Engine (Antigravity & PC automation)",
+  "bin": {
+    "chronos": "./chronos-cli.mjs"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "cli": "node chronos-cli.mjs"
+  }
+}

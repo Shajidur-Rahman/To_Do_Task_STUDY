@@ -29,6 +29,7 @@ import com.google.firebase.firestore.DocumentChange
 import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.ListenerRegistration
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.firestoreSettings
@@ -48,6 +49,7 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.UUID
 
 enum class SyncStatus {
@@ -74,8 +76,20 @@ class FirebaseSyncManager(
         private const val KEY_TOMBSTONE_CUSTOM_SUBJECTS = "key_tombstone_custom_subjects"
         private const val KEY_SLICE_MOD_TIMES = "key_slice_mod_times"
         private const val KEY_CHAIN_MOD_TIMES = "key_chain_mod_times"
+        private const val KEY_SYNCED_UID = "key_synced_baseline_uid"
+        private const val KEY_HASH_CHAINS = "key_hash_chains"
+        private const val KEY_HASH_SLICES = "key_hash_slices"
+        private const val KEY_HASH_EXAMS = "key_hash_exams"
+        private const val KEY_HASH_NEURO = "key_hash_neuro"
+        private const val KEY_HASH_STATS = "key_hash_stats"
+        private const val KEY_HASH_SHARED = "key_hash_shared"
+        private const val KEY_CONFIRMED_DEL_CHAINS = "key_confirmed_del_chains"
+        private const val KEY_CONFIRMED_DEL_SLICES = "key_confirmed_del_slices"
+        private const val KEY_CONFIRMED_DEL_EXAMS = "key_confirmed_del_exams"
         private const val MAX_TOMBSTONES = 1500
         private const val FIRESTORE_BATCH_CHUNK_SIZE = 400
+        private const val PUSH_DEBOUNCE_MS = 1500L
+        private const val QUOTA_BACKOFF_MS = 5 * 60_000L
 
         @Volatile
         private var instance: FirebaseSyncManager? = null
@@ -150,6 +164,7 @@ class FirebaseSyncManager(
     }
 
     private val activeListeners = mutableListOf<ListenerRegistration>()
+    private var listeningUid: String? = null
     private val pendingOrphanSlices = mutableMapOf<String, DailyTaskSlice>()
     private var scheduledPushJob: Job? = null
 
@@ -158,6 +173,9 @@ class FirebaseSyncManager(
 
     @Volatile
     private var pendingPushAfterRemoteApply = false
+
+    @Volatile
+    private var quotaBackoffUntilMs = 0L
 
     init {
         instance = this
@@ -290,6 +308,7 @@ class FirebaseSyncManager(
             return
         }
 
+        quotaBackoffUntilMs = 0L
         syncScope.launch {
             val ok = performInitialZeroLossMergeAndStartRealtimeSync()
             withContext(Dispatchers.Main) {
@@ -307,6 +326,10 @@ class FirebaseSyncManager(
         detachListeners()
         pendingPushAfterRemoteApply = false
         pendingOrphanSlices.clear()
+        quotaBackoffUntilMs = 0L
+        synchronized(localPrefsLock) {
+            clearSyncedBaselineLocked()
+        }
         syncScope.launch {
             try {
                 auth?.signOut()
@@ -363,6 +386,18 @@ class FirebaseSyncManager(
             removeIdsFromSetPref(KEY_TOMBSTONE_CHAINS, allIdsToRestore)
             removeIdsFromSetPref(KEY_TOMBSTONE_SLICES, allIdsToRestore)
             removeIdsFromSetPref(KEY_TOMBSTONE_EXAMS, allIdsToRestore)
+            removeIdsFromSetPref(KEY_CONFIRMED_DEL_CHAINS, allIdsToRestore)
+            removeIdsFromSetPref(KEY_CONFIRMED_DEL_SLICES, allIdsToRestore)
+            removeIdsFromSetPref(KEY_CONFIRMED_DEL_EXAMS, allIdsToRestore)
+            val chainHashes = loadStringMap(KEY_HASH_CHAINS)
+            if (chainHashes.remove(chainId) != null) saveStringMap(KEY_HASH_CHAINS, chainHashes)
+            val sliceHashes = loadStringMap(KEY_HASH_SLICES)
+            var slicesChanged = false
+            for (sid in sliceIds) {
+                if (sliceHashes.remove(sid) != null) slicesChanged = true
+            }
+            if (slicesChanged) saveStringMap(KEY_HASH_SLICES, sliceHashes)
+            syncPrefs.edit().remove(KEY_HASH_SHARED).apply()
         }
     }
 
@@ -382,9 +417,14 @@ class FirebaseSyncManager(
             removeIdsFromSetPref(KEY_TOMBSTONE_CHAINS, allRestored)
             removeIdsFromSetPref(KEY_TOMBSTONE_SLICES, allRestored)
             removeIdsFromSetPref(KEY_TOMBSTONE_EXAMS, allRestored)
+            removeIdsFromSetPref(KEY_CONFIRMED_DEL_CHAINS, allRestored)
+            removeIdsFromSetPref(KEY_CONFIRMED_DEL_SLICES, allRestored)
+            removeIdsFromSetPref(KEY_CONFIRMED_DEL_EXAMS, allRestored)
             addIdsToSetPref(KEY_TOMBSTONE_CHAINS, wipedChainIds.filter { it !in restoredChainSet })
             addIdsToSetPref(KEY_TOMBSTONE_SLICES, wipedSliceIds.filter { it !in restoredSliceSet })
             addIdsToSetPref(KEY_TOMBSTONE_EXAMS, wipedExamIds.filter { it !in restoredExamSet })
+            // Force next push/merge to re-verify all restored items cleanly
+            clearSyncedBaselineLocked()
         }
     }
 
@@ -413,7 +453,7 @@ class FirebaseSyncManager(
     }
 
     // =========================================================================
-    // LIVE CLOUD PUSH SCHEDULING
+    // INCREMENTAL DELTA CLOUD PUSH SCHEDULING (ONLY DIRTY DOCS & NEW DELETES)
     // =========================================================================
 
     fun scheduleCloudPush() {
@@ -427,19 +467,33 @@ class FirebaseSyncManager(
             null
         } ?: return
 
+        if (System.currentTimeMillis() < quotaBackoffUntilMs) {
+            return
+        }
+
         scheduledPushJob?.cancel()
         scheduledPushJob = syncScope.launch {
-            delay(650L)
+            delay(PUSH_DEBOUNCE_MS)
             pushLocalStateToCloud(currentUser.uid)
         }
     }
 
     private suspend fun pushLocalStateToCloud(uid: String) {
         val db = firestore ?: return
+        if (System.currentTimeMillis() < quotaBackoffUntilMs) return
+
+        // If we don't yet have a synced baseline for this account (e.g. first run after upgrade
+        // or full backup restore), run zero-loss merge once so only true deltas get written.
+        val baselineUid = synchronized(localPrefsLock) { syncPrefs.getString(KEY_SYNCED_UID, null) }
+        if (baselineUid != uid) {
+            performInitialZeroLossMergeAndStartRealtimeSync()
+            return
+        }
+
         syncMutex.withLock {
             try {
                 if (auth?.currentUser?.uid != uid) return
-                _syncStatus.value = SyncStatus.SYNCING
+                if (System.currentTimeMillis() < quotaBackoffUntilMs) return
 
                 val localChains = dao.getAllChainsSnapshot()
                 val localSlices = dao.getAllSlicesSnapshot()
@@ -456,91 +510,216 @@ class FirebaseSyncManager(
                 val deletedBatchExams = getIdSetPref(KEY_TOMBSTONE_BATCH_EXAMS)
                 val deletedCustomSubjects = getIdSetPref(KEY_TOMBSTONE_CUSTOM_SUBJECTS)
 
-                val sliceModTimes = synchronized(localPrefsLock) { loadTimestampMap(KEY_SLICE_MOD_TIMES) }
-                val chainModTimes = synchronized(localPrefsLock) { loadTimestampMap(KEY_CHAIN_MOD_TIMES) }
-                val now = System.currentTimeMillis()
+                val syncedChainHashes: MutableMap<String, String>
+                val syncedSliceHashes: MutableMap<String, String>
+                val syncedExamHashes: MutableMap<String, String>
+                val syncedNeuroHashes: MutableMap<String, String>
+                val syncedStatsHash: String?
+                val syncedSharedHash: String?
+                val confirmedDelChains: Set<String>
+                val confirmedDelSlices: Set<String>
+                val confirmedDelExams: Set<String>
+                val sliceModTimes: MutableMap<String, Long>
+                val chainModTimes: MutableMap<String, Long>
 
+                synchronized(localPrefsLock) {
+                    syncedChainHashes = loadStringMap(KEY_HASH_CHAINS)
+                    syncedSliceHashes = loadStringMap(KEY_HASH_SLICES)
+                    syncedExamHashes = loadStringMap(KEY_HASH_EXAMS)
+                    syncedNeuroHashes = loadStringMap(KEY_HASH_NEURO)
+                    syncedStatsHash = syncPrefs.getString(KEY_HASH_STATS, null)
+                    syncedSharedHash = syncPrefs.getString(KEY_HASH_SHARED, null)
+                    confirmedDelChains = syncPrefs.getStringSet(KEY_CONFIRMED_DEL_CHAINS, emptySet())?.toSet() ?: emptySet()
+                    confirmedDelSlices = syncPrefs.getStringSet(KEY_CONFIRMED_DEL_SLICES, emptySet())?.toSet() ?: emptySet()
+                    confirmedDelExams = syncPrefs.getStringSet(KEY_CONFIRMED_DEL_EXAMS, emptySet())?.toSet() ?: emptySet()
+                    sliceModTimes = loadTimestampMap(KEY_SLICE_MOD_TIMES)
+                    chainModTimes = loadTimestampMap(KEY_CHAIN_MOD_TIMES)
+                }
+
+                val now = System.currentTimeMillis()
                 val userDoc = db.collection("users").document(uid)
                 val ops = mutableListOf<BatchOp>()
 
+                val dirtyChainHashes = mutableMapOf<String, String>()
+                val dirtySliceHashes = mutableMapOf<String, String>()
+                val dirtyExamHashes = mutableMapOf<String, String>()
+                val dirtyNeuroHashes = mutableMapOf<String, String>()
+                var chainTsChanged = false
+                var sliceTsChanged = false
+
                 for (chain in localChains) {
-                    val ts = chainModTimes[chain.chainId] ?: now
-                    ops.add(
-                        BatchOp.Set(
-                            userDoc.collection("chains").document(chain.chainId),
-                            chain.toFirestoreMap(localDeviceId, ts)
+                    val hash = chain.contentHash()
+                    if (syncedChainHashes[chain.chainId] != hash) {
+                        val ts = maxOf(chainModTimes[chain.chainId] ?: 0L, now)
+                        chainModTimes[chain.chainId] = ts
+                        chainTsChanged = true
+                        ops.add(
+                            BatchOp.Set(
+                                userDoc.collection("chains").document(chain.chainId),
+                                chain.toFirestoreMap(localDeviceId, ts)
+                            )
                         )
-                    )
+                        dirtyChainHashes[chain.chainId] = hash
+                    }
                 }
 
                 for (slice in localSlices) {
-                    val ts = sliceModTimes[slice.sliceId] ?: slice.completedAtTimestamp ?: now
-                    ops.add(
-                        BatchOp.Set(
-                            userDoc.collection("slices").document(slice.sliceId),
-                            slice.toFirestoreMap(localDeviceId, ts)
+                    val hash = slice.contentHash()
+                    if (syncedSliceHashes[slice.sliceId] != hash) {
+                        val ts = maxOf(sliceModTimes[slice.sliceId] ?: 0L, now)
+                        sliceModTimes[slice.sliceId] = ts
+                        sliceTsChanged = true
+                        ops.add(
+                            BatchOp.Set(
+                                userDoc.collection("slices").document(slice.sliceId),
+                                slice.toFirestoreMap(localDeviceId, ts)
+                            )
                         )
-                    )
+                        dirtySliceHashes[slice.sliceId] = hash
+                    }
                 }
 
                 for (exam in localExams) {
-                    ops.add(
-                        BatchOp.Set(
-                            userDoc.collection("exam_countdowns").document(exam.examId),
-                            exam.toFirestoreMap(localDeviceId, now)
+                    val hash = exam.contentHash()
+                    if (syncedExamHashes[exam.examId] != hash) {
+                        ops.add(
+                            BatchOp.Set(
+                                userDoc.collection("exam_countdowns").document(exam.examId),
+                                exam.toFirestoreMap(localDeviceId, now)
+                            )
                         )
-                    )
+                        dirtyExamHashes[exam.examId] = hash
+                    }
                 }
 
                 for (neuro in localNeuro) {
+                    val hash = neuro.contentHash()
+                    if (syncedNeuroHashes[neuro.sessionId] != hash) {
+                        ops.add(
+                            BatchOp.Set(
+                                userDoc.collection("neuro_sessions").document(neuro.sessionId),
+                                neuro.toFirestoreMap(localDeviceId, neuro.timestamp)
+                            )
+                        )
+                        dirtyNeuroHashes[neuro.sessionId] = hash
+                    }
+                }
+
+                val currentStatsHash = localStats.contentHash()
+                val statsDirty = syncedStatsHash != currentStatsHash
+                if (statsDirty) {
                     ops.add(
                         BatchOp.Set(
-                            userDoc.collection("neuro_sessions").document(neuro.sessionId),
-                            neuro.toFirestoreMap(localDeviceId, neuro.timestamp)
+                            userDoc.collection("meta").document("user_stats"),
+                            localStats.toFirestoreMap(localDeviceId, now)
                         )
                     )
                 }
 
-                ops.add(
-                    BatchOp.Set(
-                        userDoc.collection("meta").document("user_stats"),
-                        localStats.toFirestoreMap(localDeviceId, now)
+                val batchJson = BatchExamStore.exportToJsonString(localBatchExams)
+                val customSubJson = CustomSubjectAndAiStore.exportCustomSubjectsJson(localCustomSubjects)
+                val chainLinksJson = CustomSubjectAndAiStore.exportChainLinksJson(localChainLinks)
+                val trimmedDelChains = deletedChains.toList().takeLast(MAX_TOMBSTONES)
+                val trimmedDelSlices = deletedSlices.toList().takeLast(MAX_TOMBSTONES)
+                val trimmedDelExams = deletedExams.toList().takeLast(MAX_TOMBSTONES)
+                val trimmedDelBatch = deletedBatchExams.toList().takeLast(MAX_TOMBSTONES)
+                val trimmedDelCustom = deletedCustomSubjects.toList().takeLast(MAX_TOMBSTONES)
+
+                val currentSharedHash = computeSharedStoresHash(
+                    batchJson,
+                    customSubJson,
+                    chainLinksJson,
+                    trimmedDelChains,
+                    trimmedDelSlices,
+                    trimmedDelExams,
+                    trimmedDelBatch,
+                    trimmedDelCustom
+                )
+                val sharedDirty = syncedSharedHash != currentSharedHash
+                if (sharedDirty) {
+                    val sharedMeta = hashMapOf<String, Any?>(
+                        "batchExamsJson" to batchJson,
+                        "customSubjectsJson" to customSubJson,
+                        "chainLinksJson" to chainLinksJson,
+                        "deletedChainIds" to trimmedDelChains,
+                        "deletedSliceIds" to trimmedDelSlices,
+                        "deletedExamCountdownIds" to trimmedDelExams,
+                        "deletedBatchExamIds" to trimmedDelBatch,
+                        "deletedCustomSubjectIds" to trimmedDelCustom,
+                        "lastUpdatedByDeviceId" to localDeviceId,
+                        "lastModifiedTimestamp" to now
                     )
-                )
+                    ops.add(BatchOp.Set(userDoc.collection("meta").document("shared_stores"), sharedMeta))
+                }
 
-                val sharedMeta = hashMapOf<String, Any?>(
-                    "batchExamsJson" to BatchExamStore.exportToJsonString(localBatchExams),
-                    "customSubjectsJson" to CustomSubjectAndAiStore.exportCustomSubjectsJson(localCustomSubjects),
-                    "chainLinksJson" to CustomSubjectAndAiStore.exportChainLinksJson(localChainLinks),
-                    "deletedChainIds" to deletedChains.toList().takeLast(MAX_TOMBSTONES),
-                    "deletedSliceIds" to deletedSlices.toList().takeLast(MAX_TOMBSTONES),
-                    "deletedExamCountdownIds" to deletedExams.toList().takeLast(MAX_TOMBSTONES),
-                    "deletedBatchExamIds" to deletedBatchExams.toList().takeLast(MAX_TOMBSTONES),
-                    "deletedCustomSubjectIds" to deletedCustomSubjects.toList().takeLast(MAX_TOMBSTONES),
-                    "lastUpdatedByDeviceId" to localDeviceId,
-                    "lastModifiedTimestamp" to now
-                )
-                ops.add(BatchOp.Set(userDoc.collection("meta").document("shared_stores"), sharedMeta))
+                // Only delete cloud docs that haven't already been confirmed deleted!
+                val newlyDeletedChains = deletedChains.filter { it !in confirmedDelChains }
+                val newlyDeletedSlices = deletedSlices.filter { it !in confirmedDelSlices }
+                val newlyDeletedExams = deletedExams.filter { it !in confirmedDelExams }
 
-                for (chainId in deletedChains) {
+                for (chainId in newlyDeletedChains) {
                     ops.add(BatchOp.Delete(userDoc.collection("chains").document(chainId)))
                 }
-                for (sliceId in deletedSlices) {
+                for (sliceId in newlyDeletedSlices) {
                     ops.add(BatchOp.Delete(userDoc.collection("slices").document(sliceId)))
                 }
-                for (examId in deletedExams) {
+                for (examId in newlyDeletedExams) {
                     ops.add(BatchOp.Delete(userDoc.collection("exam_countdowns").document(examId)))
                 }
 
+                // Zero changes -> zero Firestore writes!
+                if (ops.isEmpty()) {
+                    _syncErrorMessage.value = null
+                    _syncStatus.value = SyncStatus.SYNCED_LIVE
+                    return
+                }
+
+                _syncStatus.value = SyncStatus.SYNCING
                 commitChunkedBatches(db, ops)
 
+                // Persist updated content-hash baseline ONLY after Firestore commit succeeds
+                synchronized(localPrefsLock) {
+                    if (dirtyChainHashes.isNotEmpty() || newlyDeletedChains.isNotEmpty()) {
+                        syncedChainHashes.putAll(dirtyChainHashes)
+                        newlyDeletedChains.forEach { syncedChainHashes.remove(it) }
+                        saveStringMap(KEY_HASH_CHAINS, syncedChainHashes)
+                    }
+                    if (dirtySliceHashes.isNotEmpty() || newlyDeletedSlices.isNotEmpty()) {
+                        syncedSliceHashes.putAll(dirtySliceHashes)
+                        newlyDeletedSlices.forEach { syncedSliceHashes.remove(it) }
+                        saveStringMap(KEY_HASH_SLICES, syncedSliceHashes)
+                    }
+                    if (dirtyExamHashes.isNotEmpty() || newlyDeletedExams.isNotEmpty()) {
+                        syncedExamHashes.putAll(dirtyExamHashes)
+                        newlyDeletedExams.forEach { syncedExamHashes.remove(it) }
+                        saveStringMap(KEY_HASH_EXAMS, syncedExamHashes)
+                    }
+                    if (dirtyNeuroHashes.isNotEmpty()) {
+                        syncedNeuroHashes.putAll(dirtyNeuroHashes)
+                        saveStringMap(KEY_HASH_NEURO, syncedNeuroHashes)
+                    }
+                    if (chainTsChanged) saveTimestampMap(KEY_CHAIN_MOD_TIMES, chainModTimes)
+                    if (sliceTsChanged) saveTimestampMap(KEY_SLICE_MOD_TIMES, sliceModTimes)
+                    if (statsDirty) syncPrefs.edit().putString(KEY_HASH_STATS, currentStatsHash).apply()
+                    if (sharedDirty) syncPrefs.edit().putString(KEY_HASH_SHARED, currentSharedHash).apply()
+                    if (newlyDeletedChains.isNotEmpty()) addIdsToSetPref(KEY_CONFIRMED_DEL_CHAINS, newlyDeletedChains)
+                    if (newlyDeletedSlices.isNotEmpty()) addIdsToSetPref(KEY_CONFIRMED_DEL_SLICES, newlyDeletedSlices)
+                    if (newlyDeletedExams.isNotEmpty()) addIdsToSetPref(KEY_CONFIRMED_DEL_EXAMS, newlyDeletedExams)
+                }
+
                 val completedAt = System.currentTimeMillis()
+                quotaBackoffUntilMs = 0L
                 syncPrefs.edit().putLong(KEY_LAST_SYNCED_TS, completedAt).apply()
                 _lastSyncedTimestamp.value = completedAt
                 _syncErrorMessage.value = null
                 _syncStatus.value = SyncStatus.SYNCED_LIVE
             } catch (e: Exception) {
-                _syncErrorMessage.value = e.localizedMessage ?: "Cloud push failed"
+                if (isQuotaExceededError(e)) {
+                    quotaBackoffUntilMs = System.currentTimeMillis() + QUOTA_BACKOFF_MS
+                    _syncErrorMessage.value = "Firebase daily quota reached — saved locally, will auto-sync after reset."
+                } else {
+                    _syncErrorMessage.value = e.localizedMessage ?: "Cloud push failed"
+                }
                 _syncStatus.value = SyncStatus.SYNC_ERROR
             }
         }
@@ -719,34 +898,52 @@ class FirebaseSyncManager(
                     lastStudyEpochDay = listOfNotNull(localStats.lastStudyEpochDay, cloudStats?.lastStudyEpochDay).maxOrNull()
                 )
 
-                // 3D. Exam Countdowns Union
-                val cloudExams = cloudExamsSnap.documents.mapNotNull { it.toExamCountdownEntity() }
+                // 3D. Exam Countdowns Union (3-way aware so PC edits/pins win cleanly when unchanged locally)
+                val syncedExamHashes = synchronized(localPrefsLock) { loadStringMap(KEY_HASH_EXAMS) }
+                val lastSyncedTs = syncPrefs.getLong(KEY_LAST_SYNCED_TS, 0L)
+                val cloudExamsWithTs = cloudExamsSnap.documents.mapNotNull { doc ->
+                    doc.toExamCountdownEntity()?.let { it to (doc.getLong("lastModifiedTimestamp") ?: 0L) }
+                }
+                val cloudExamMap = cloudExamsWithTs.associate { it.first.examId to it.first }
                 val examMap = linkedMapOf<String, ExamCountdownEntity>()
                 for (exam in localExams) {
                     if (exam.examId !in allDeletedExams) examMap[exam.examId] = exam
                 }
-                for (exam in cloudExams) {
-                    if (exam.examId !in allDeletedExams && exam.examId !in examMap) {
-                        examMap[exam.examId] = exam
+                for ((cloudExam, cloudTs) in cloudExamsWithTs) {
+                    if (cloudExam.examId in allDeletedExams) continue
+                    val localExam = examMap[cloudExam.examId]
+                    if (localExam == null) {
+                        examMap[cloudExam.examId] = cloudExam
+                    } else if (localExam != cloudExam) {
+                        val localUnchanged = syncedExamHashes[localExam.examId] == localExam.contentHash()
+                        if (localUnchanged || cloudTs > lastSyncedTs) {
+                            examMap[cloudExam.examId] = cloudExam
+                        }
                     }
                 }
                 val mergedExams = normalizePinnedExam(examMap.values.toList())
 
                 // 3E. Neuro Sessions Union
                 val cloudNeuro = cloudNeuroSnap.documents.mapNotNull { it.toNeuroSessionEntity() }
+                val cloudNeuroMap = cloudNeuro.associateBy { it.sessionId }
                 val neuroMap = linkedMapOf<String, NeuroSessionEntity>()
                 for (s in localNeuro) neuroMap[s.sessionId] = s
                 for (s in cloudNeuro) if (s.sessionId !in neuroMap) neuroMap[s.sessionId] = s
                 val mergedNeuro = neuroMap.values.toList()
 
                 // 3F. SharedPreferences Stores (Custom Subjects, Chain Links & Batch Exams)
+                val cloudSharedTs = cloudSharedSnap.getLong("lastModifiedTimestamp") ?: 0L
+                val cloudSharedDevice = cloudSharedSnap.getString("lastUpdatedByDeviceId")
+                val preferCloudShared = cloudSharedDevice != localDeviceId && cloudSharedTs > lastSyncedTs
+
                 val cloudCustomSubjects = CustomSubjectAndAiStore.parseCustomSubjectsJson(
                     cloudSharedSnap.getString("customSubjectsJson")
                 )
                 val mergedCustomSubjects = mergeCustomSubjects(
                     local = localCustomSubjects,
                     cloud = cloudCustomSubjects,
-                    deletedIds = allDeletedCustomSubs
+                    deletedIds = allDeletedCustomSubs,
+                    preferCloudOnConflict = preferCloudShared
                 )
 
                 val cloudChainLinks = CustomSubjectAndAiStore.parseChainLinksJson(
@@ -756,7 +953,8 @@ class FirebaseSyncManager(
                     local = localChainLinks,
                     cloud = cloudChainLinks,
                     deletedChainIds = allDeletedChains,
-                    validChainIds = validChainIds
+                    validChainIds = validChainIds,
+                    preferCloudOnConflict = preferCloudShared
                 )
 
                 val cloudBatchExams = BatchExamStore.parseJsonArray(
@@ -789,86 +987,162 @@ class FirebaseSyncManager(
                     finishApplyingRemoteUpdateLocked()
                 }
 
-                // 5. Commit Merged State & Tombstones back to Firestore via Chunked WriteBatch (<= 400 ops)
+                // 5. Commit ONLY TRUE DIFFS back to Firestore (0 writes if local == cloud!)
                 val ops = mutableListOf<BatchOp>()
                 for (chain in mergedChains) {
-                    val ts = mergedChainTimestamps[chain.chainId] ?: now
-                    ops.add(
-                        BatchOp.Set(
-                            userDoc.collection("chains").document(chain.chainId),
-                            chain.toFirestoreMap(localDeviceId, ts)
+                    if (cloudChainMap[chain.chainId]?.first != chain) {
+                        val ts = mergedChainTimestamps[chain.chainId] ?: now
+                        ops.add(
+                            BatchOp.Set(
+                                userDoc.collection("chains").document(chain.chainId),
+                                chain.toFirestoreMap(localDeviceId, ts)
+                            )
                         )
-                    )
+                    }
                 }
                 for (slice in mergedSlices) {
-                    val ts = mergedSliceTimestamps[slice.sliceId] ?: slice.completedAtTimestamp ?: now
-                    ops.add(
-                        BatchOp.Set(
-                            userDoc.collection("slices").document(slice.sliceId),
-                            slice.toFirestoreMap(localDeviceId, ts)
+                    if (cloudSliceMap[slice.sliceId]?.first != slice) {
+                        val ts = mergedSliceTimestamps[slice.sliceId] ?: slice.completedAtTimestamp ?: now
+                        ops.add(
+                            BatchOp.Set(
+                                userDoc.collection("slices").document(slice.sliceId),
+                                slice.toFirestoreMap(localDeviceId, ts)
+                            )
                         )
-                    )
+                    }
                 }
                 for (exam in mergedExams) {
-                    ops.add(
-                        BatchOp.Set(
-                            userDoc.collection("exam_countdowns").document(exam.examId),
-                            exam.toFirestoreMap(localDeviceId, now)
+                    if (cloudExamMap[exam.examId] != exam) {
+                        ops.add(
+                            BatchOp.Set(
+                                userDoc.collection("exam_countdowns").document(exam.examId),
+                                exam.toFirestoreMap(localDeviceId, now)
+                            )
                         )
-                    )
+                    }
                 }
                 for (neuro in mergedNeuro) {
+                    if (cloudNeuroMap[neuro.sessionId] != neuro) {
+                        ops.add(
+                            BatchOp.Set(
+                                userDoc.collection("neuro_sessions").document(neuro.sessionId),
+                                neuro.toFirestoreMap(localDeviceId, neuro.timestamp)
+                            )
+                        )
+                    }
+                }
+
+                if (cloudStats != mergedStats) {
                     ops.add(
                         BatchOp.Set(
-                            userDoc.collection("neuro_sessions").document(neuro.sessionId),
-                            neuro.toFirestoreMap(localDeviceId, neuro.timestamp)
+                            userDoc.collection("meta").document("user_stats"),
+                            mergedStats.toFirestoreMap(localDeviceId, now)
                         )
                     )
                 }
 
-                ops.add(
-                    BatchOp.Set(
-                        userDoc.collection("meta").document("user_stats"),
-                        mergedStats.toFirestoreMap(localDeviceId, now)
+                val mergedBatchJson = BatchExamStore.exportToJsonString(mergedBatchExams)
+                val mergedCustomSubJson = CustomSubjectAndAiStore.exportCustomSubjectsJson(mergedCustomSubjects)
+                val mergedChainLinksJson = CustomSubjectAndAiStore.exportChainLinksJson(mergedChainLinks)
+                val trimmedDelChains = allDeletedChains.toList().takeLast(MAX_TOMBSTONES)
+                val trimmedDelSlices = allDeletedSlices.toList().takeLast(MAX_TOMBSTONES)
+                val trimmedDelExams = allDeletedExams.toList().takeLast(MAX_TOMBSTONES)
+                val trimmedDelBatch = allDeletedBatchExams.toList().takeLast(MAX_TOMBSTONES)
+                val trimmedDelCustom = allDeletedCustomSubs.toList().takeLast(MAX_TOMBSTONES)
+
+                val sharedNeedsWrite = !cloudSharedSnap.exists() ||
+                    cloudBatchExams != mergedBatchExams ||
+                    cloudCustomSubjects != mergedCustomSubjects ||
+                    cloudChainLinks != mergedChainLinks ||
+                    cloudDeletedChains != allDeletedChains ||
+                    cloudDeletedSlices != allDeletedSlices ||
+                    cloudDeletedExams != allDeletedExams ||
+                    cloudDeletedBatchExams != allDeletedBatchExams ||
+                    cloudDeletedCustomSubs != allDeletedCustomSubs
+
+                if (sharedNeedsWrite) {
+                    val mergedSharedMap = hashMapOf<String, Any?>(
+                        "batchExamsJson" to mergedBatchJson,
+                        "customSubjectsJson" to mergedCustomSubJson,
+                        "chainLinksJson" to mergedChainLinksJson,
+                        "deletedTombstoneIds" to emptyList<String>(),
+                        "deletedChainIds" to trimmedDelChains,
+                        "deletedSliceIds" to trimmedDelSlices,
+                        "deletedExamCountdownIds" to trimmedDelExams,
+                        "deletedBatchExamIds" to trimmedDelBatch,
+                        "deletedCustomSubjectIds" to trimmedDelCustom,
+                        "lastUpdatedByDeviceId" to localDeviceId,
+                        "lastModifiedTimestamp" to now
                     )
-                )
+                    ops.add(BatchOp.Set(userDoc.collection("meta").document("shared_stores"), mergedSharedMap))
+                }
 
-                val mergedSharedMap = hashMapOf<String, Any?>(
-                    "batchExamsJson" to BatchExamStore.exportToJsonString(mergedBatchExams),
-                    "customSubjectsJson" to CustomSubjectAndAiStore.exportCustomSubjectsJson(mergedCustomSubjects),
-                    "chainLinksJson" to CustomSubjectAndAiStore.exportChainLinksJson(mergedChainLinks),
-                    "deletedTombstoneIds" to emptyList<String>(),
-                    "deletedChainIds" to allDeletedChains.toList().takeLast(MAX_TOMBSTONES),
-                    "deletedSliceIds" to allDeletedSlices.toList().takeLast(MAX_TOMBSTONES),
-                    "deletedExamCountdownIds" to allDeletedExams.toList().takeLast(MAX_TOMBSTONES),
-                    "deletedBatchExamIds" to allDeletedBatchExams.toList().takeLast(MAX_TOMBSTONES),
-                    "deletedCustomSubjectIds" to allDeletedCustomSubs.toList().takeLast(MAX_TOMBSTONES),
-                    "lastUpdatedByDeviceId" to localDeviceId,
-                    "lastModifiedTimestamp" to now
-                )
-                ops.add(BatchOp.Set(userDoc.collection("meta").document("shared_stores"), mergedSharedMap))
-
-                for (chainId in allDeletedChains) ops.add(BatchOp.Delete(userDoc.collection("chains").document(chainId)))
-                for (sliceId in allDeletedSlices) ops.add(BatchOp.Delete(userDoc.collection("slices").document(sliceId)))
-                for (examId in allDeletedExams) ops.add(BatchOp.Delete(userDoc.collection("exam_countdowns").document(examId)))
+                // Only delete docs that STILL exist in Cloud (never re-delete already-deleted tombstones!)
+                for (chainId in allDeletedChains) {
+                    if (chainId in cloudChainMap) {
+                        ops.add(BatchOp.Delete(userDoc.collection("chains").document(chainId)))
+                    }
+                }
+                for (sliceId in allDeletedSlices) {
+                    if (sliceId in cloudSliceMap) {
+                        ops.add(BatchOp.Delete(userDoc.collection("slices").document(sliceId)))
+                    }
+                }
+                for (examId in allDeletedExams) {
+                    if (examId in cloudExamMap) {
+                        ops.add(BatchOp.Delete(userDoc.collection("exam_countdowns").document(examId)))
+                    }
+                }
 
                 commitChunkedBatches(db, ops)
 
+                // Save complete synced fingerprint baseline so subsequent taps only push 1-2 dirty docs
+                val mergedSharedHash = computeSharedStoresHash(
+                    mergedBatchJson,
+                    mergedCustomSubJson,
+                    mergedChainLinksJson,
+                    trimmedDelChains,
+                    trimmedDelSlices,
+                    trimmedDelExams,
+                    trimmedDelBatch,
+                    trimmedDelCustom
+                )
+                synchronized(localPrefsLock) {
+                    saveStringMap(KEY_HASH_CHAINS, mergedChains.associate { it.chainId to it.contentHash() })
+                    saveStringMap(KEY_HASH_SLICES, mergedSlices.associate { it.sliceId to it.contentHash() })
+                    saveStringMap(KEY_HASH_EXAMS, mergedExams.associate { it.examId to it.contentHash() })
+                    saveStringMap(KEY_HASH_NEURO, mergedNeuro.associate { it.sessionId to it.contentHash() })
+                    syncPrefs.edit()
+                        .putString(KEY_SYNCED_UID, uid)
+                        .putString(KEY_HASH_STATS, mergedStats.contentHash())
+                        .putString(KEY_HASH_SHARED, mergedSharedHash)
+                        .putStringSet(KEY_CONFIRMED_DEL_CHAINS, trimmedDelChains.toSet())
+                        .putStringSet(KEY_CONFIRMED_DEL_SLICES, trimmedDelSlices.toSet())
+                        .putStringSet(KEY_CONFIRMED_DEL_EXAMS, trimmedDelExams.toSet())
+                        .apply()
+                }
+
                 val completedAt = System.currentTimeMillis()
+                quotaBackoffUntilMs = 0L
                 syncPrefs.edit().putLong(KEY_LAST_SYNCED_TS, completedAt).apply()
                 _lastSyncedTimestamp.value = completedAt
                 _syncErrorMessage.value = null
                 _syncStatus.value = SyncStatus.SYNCED_LIVE
 
-                // 6. Attach Live Multi-Device Realtime Listeners
-                if (auth?.currentUser?.uid == uid) {
+                // 6. Attach Live Multi-Device Realtime Listeners (reuse if already listening for same UID!)
+                if (auth?.currentUser?.uid == uid && (listeningUid != uid || activeListeners.isEmpty())) {
                     startRealtimeListenersLocked(db, uid)
                 }
                 true
             } catch (e: Exception) {
-                _syncErrorMessage.value = e.localizedMessage ?: "Cloud sync error"
+                if (isQuotaExceededError(e)) {
+                    quotaBackoffUntilMs = System.currentTimeMillis() + QUOTA_BACKOFF_MS
+                    _syncErrorMessage.value = "Firebase daily quota reached — saved locally, will auto-sync after reset."
+                } else {
+                    _syncErrorMessage.value = e.localizedMessage ?: "Cloud sync error"
+                }
                 _syncStatus.value = SyncStatus.SYNC_ERROR
-                if (auth?.currentUser?.uid == uid) {
+                if (auth?.currentUser?.uid == uid && (listeningUid != uid || activeListeners.isEmpty())) {
                     startRealtimeListenersLocked(db, uid)
                 }
                 false
@@ -878,11 +1152,16 @@ class FirebaseSyncManager(
 
     private fun startRealtimeListenersLocked(db: FirebaseFirestore, uid: String) {
         detachListeners()
+        listeningUid = uid
         val userDoc = db.collection("users").document(uid)
 
         // 1. Live Chains Listener
         activeListeners += userDoc.collection("chains").addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) return@addSnapshotListener
+            if (error != null) {
+                handleListenerError(error)
+                return@addSnapshotListener
+            }
+            if (snapshot == null) return@addSnapshotListener
             val remoteDocs = snapshot.documentChanges.mapNotNull { change ->
                 if (change.type == DocumentChange.Type.REMOVED) return@mapNotNull null
                 val doc = change.document
@@ -899,6 +1178,7 @@ class FirebaseSyncManager(
                         val existingChains = dao.getAllChainsSnapshot().associateBy { it.chainId }
                         val localChainModTimes = synchronized(localPrefsLock) { loadTimestampMap(KEY_CHAIN_MOD_TIMES) }
                         val toUpsert = mutableListOf<StudyTopicChain>()
+                        val confirmedCloudHashes = mutableMapOf<String, String>()
 
                         for (doc in remoteDocs) {
                             val remoteChain = doc.toStudyTopicChain() ?: continue
@@ -919,6 +1199,9 @@ class FirebaseSyncManager(
                                     bossMaxHp = maxOf(localChain.bossMaxHp, remoteChain.bossMaxHp)
                                 )
                             }
+                            if (resolved == remoteChain) {
+                                confirmedCloudHashes[resolved.chainId] = resolved.contentHash()
+                            }
                             if (resolved != localChain) {
                                 toUpsert.add(resolved)
                                 synchronized(localPrefsLock) {
@@ -934,6 +1217,13 @@ class FirebaseSyncManager(
                             flushPendingOrphanSlicesLocked()
                             ChronosWidgetUpdater.requestUpdate(appContext)
                         }
+                        if (confirmedCloudHashes.isNotEmpty()) {
+                            synchronized(localPrefsLock) {
+                                val hashes = loadStringMap(KEY_HASH_CHAINS)
+                                hashes.putAll(confirmedCloudHashes)
+                                saveStringMap(KEY_HASH_CHAINS, hashes)
+                            }
+                        }
                         markLiveSyncSuccess()
                     } finally {
                         finishApplyingRemoteUpdateLocked()
@@ -944,7 +1234,11 @@ class FirebaseSyncManager(
 
         // 2. Live Slices Listener
         activeListeners += userDoc.collection("slices").addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) return@addSnapshotListener
+            if (error != null) {
+                handleListenerError(error)
+                return@addSnapshotListener
+            }
+            if (snapshot == null) return@addSnapshotListener
             val remoteDocs = snapshot.documentChanges.mapNotNull { change ->
                 if (change.type == DocumentChange.Type.REMOVED) return@mapNotNull null
                 val doc = change.document
@@ -963,6 +1257,7 @@ class FirebaseSyncManager(
                         val existingSlices = dao.getAllSlicesSnapshot().associateBy { it.sliceId }
                         val localModTimes = synchronized(localPrefsLock) { loadTimestampMap(KEY_SLICE_MOD_TIMES) }
                         val toUpsert = mutableListOf<DailyTaskSlice>()
+                        val confirmedCloudHashes = mutableMapOf<String, String>()
 
                         for (doc in remoteDocs) {
                             val remoteSlice = doc.toDailyTaskSlice() ?: continue
@@ -982,6 +1277,9 @@ class FirebaseSyncManager(
                                 continue
                             }
 
+                            if (resolved == remoteSlice) {
+                                confirmedCloudHashes[resolved.sliceId] = resolved.contentHash()
+                            }
                             if (resolved != localSlice) {
                                 toUpsert.add(resolved)
                                 synchronized(localPrefsLock) {
@@ -996,6 +1294,13 @@ class FirebaseSyncManager(
                             dao.upsertSlices(toUpsert)
                             ChronosWidgetUpdater.requestUpdate(appContext)
                         }
+                        if (confirmedCloudHashes.isNotEmpty()) {
+                            synchronized(localPrefsLock) {
+                                val hashes = loadStringMap(KEY_HASH_SLICES)
+                                hashes.putAll(confirmedCloudHashes)
+                                saveStringMap(KEY_HASH_SLICES, hashes)
+                            }
+                        }
                         markLiveSyncSuccess()
                     } finally {
                         finishApplyingRemoteUpdateLocked()
@@ -1006,7 +1311,11 @@ class FirebaseSyncManager(
 
         // 3. Live Exam Countdowns Listener
         activeListeners += userDoc.collection("exam_countdowns").addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) return@addSnapshotListener
+            if (error != null) {
+                handleListenerError(error)
+                return@addSnapshotListener
+            }
+            if (snapshot == null) return@addSnapshotListener
             val remoteDocs = snapshot.documentChanges.mapNotNull { change ->
                 if (change.type == DocumentChange.Type.REMOVED) return@mapNotNull null
                 val doc = change.document
@@ -1025,7 +1334,18 @@ class FirebaseSyncManager(
                         if (remoteExams.isNotEmpty()) {
                             val existing = dao.getAllExamCountdownsSnapshot().associateBy { it.examId }.toMutableMap()
                             for (re in remoteExams) existing[re.examId] = re
-                            dao.upsertExamCountdowns(normalizePinnedExam(existing.values.toList()))
+                            val normalized = normalizePinnedExam(existing.values.toList())
+                            dao.upsertExamCountdowns(normalized)
+                            val remoteById = remoteExams.associateBy { it.examId }
+                            synchronized(localPrefsLock) {
+                                val hashes = loadStringMap(KEY_HASH_EXAMS)
+                                for (ex in normalized) {
+                                    if (remoteById[ex.examId] == ex) {
+                                        hashes[ex.examId] = ex.contentHash()
+                                    }
+                                }
+                                saveStringMap(KEY_HASH_EXAMS, hashes)
+                            }
                         }
                         markLiveSyncSuccess()
                     } finally {
@@ -1037,7 +1357,11 @@ class FirebaseSyncManager(
 
         // 4. Live Neuro Sessions Listener
         activeListeners += userDoc.collection("neuro_sessions").addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) return@addSnapshotListener
+            if (error != null) {
+                handleListenerError(error)
+                return@addSnapshotListener
+            }
+            if (snapshot == null) return@addSnapshotListener
             val remoteDocs = snapshot.documentChanges.mapNotNull { change ->
                 if (change.type == DocumentChange.Type.REMOVED) return@mapNotNull null
                 val doc = change.document
@@ -1053,6 +1377,11 @@ class FirebaseSyncManager(
                         val sessions = remoteDocs.mapNotNull { it.toNeuroSessionEntity() }
                         if (sessions.isNotEmpty()) {
                             dao.upsertNeuroSessions(sessions)
+                            synchronized(localPrefsLock) {
+                                val hashes = loadStringMap(KEY_HASH_NEURO)
+                                for (s in sessions) hashes[s.sessionId] = s.contentHash()
+                                saveStringMap(KEY_HASH_NEURO, hashes)
+                            }
                         }
                         markLiveSyncSuccess()
                     } finally {
@@ -1064,7 +1393,11 @@ class FirebaseSyncManager(
 
         // 5. Live Meta Listener (user_stats + shared_stores + tombstones)
         activeListeners += userDoc.collection("meta").addSnapshotListener { snapshot, error ->
-            if (error != null || snapshot == null) return@addSnapshotListener
+            if (error != null) {
+                handleListenerError(error)
+                return@addSnapshotListener
+            }
+            if (snapshot == null) return@addSnapshotListener
             val remoteDocs = snapshot.documentChanges.mapNotNull { change ->
                 if (change.type == DocumentChange.Type.REMOVED) return@mapNotNull null
                 val doc = change.document
@@ -1100,6 +1433,11 @@ class FirebaseSyncManager(
                                     if (merged != localStats) {
                                         dao.upsertUserStats(merged)
                                     }
+                                    if (merged == cloudStats) {
+                                        synchronized(localPrefsLock) {
+                                            syncPrefs.edit().putString(KEY_HASH_STATS, merged.contentHash()).apply()
+                                        }
+                                    }
                                 }
 
                                 "shared_stores" -> {
@@ -1115,6 +1453,22 @@ class FirebaseSyncManager(
                                         addIdsToSetPref(KEY_TOMBSTONE_EXAMS, cloudDelExams)
                                         addIdsToSetPref(KEY_TOMBSTONE_BATCH_EXAMS, cloudDelBatch)
                                         addIdsToSetPref(KEY_TOMBSTONE_CUSTOM_SUBJECTS, cloudDelCustom)
+                                        addIdsToSetPref(KEY_CONFIRMED_DEL_CHAINS, cloudDelChains)
+                                        addIdsToSetPref(KEY_CONFIRMED_DEL_SLICES, cloudDelSlices)
+                                        addIdsToSetPref(KEY_CONFIRMED_DEL_EXAMS, cloudDelExams)
+
+                                        val chainHashes = loadStringMap(KEY_HASH_CHAINS)
+                                        if (cloudDelChains.any { chainHashes.remove(it) != null }) {
+                                            saveStringMap(KEY_HASH_CHAINS, chainHashes)
+                                        }
+                                        val sliceHashes = loadStringMap(KEY_HASH_SLICES)
+                                        if (cloudDelSlices.any { sliceHashes.remove(it) != null }) {
+                                            saveStringMap(KEY_HASH_SLICES, sliceHashes)
+                                        }
+                                        val examHashes = loadStringMap(KEY_HASH_EXAMS)
+                                        if (cloudDelExams.any { examHashes.remove(it) != null }) {
+                                            saveStringMap(KEY_HASH_EXAMS, examHashes)
+                                        }
                                     }
 
                                     // Propagate explicit deletes to local Room DB
@@ -1130,31 +1484,66 @@ class FirebaseSyncManager(
                                         dao.deleteExam(examId)
                                     }
 
-                                    // Merge Custom Subjects & Chain Links
+                                    // Merge Custom Subjects & Chain Links (prefer incoming cloud edit on live update)
                                     val validChainIds = dao.getAllChainsSnapshot().map { it.chainId }.toHashSet()
+                                    val cloudCustomSubs = CustomSubjectAndAiStore.parseCustomSubjectsJson(doc.getString("customSubjectsJson"))
+                                    val allDelCustom = getIdSetPref(KEY_TOMBSTONE_CUSTOM_SUBJECTS)
                                     val mergedCustomSubs = mergeCustomSubjects(
                                         local = CustomSubjectAndAiStore.getCustomSubjects(),
-                                        cloud = CustomSubjectAndAiStore.parseCustomSubjectsJson(doc.getString("customSubjectsJson")),
-                                        deletedIds = getIdSetPref(KEY_TOMBSTONE_CUSTOM_SUBJECTS)
+                                        cloud = cloudCustomSubs,
+                                        deletedIds = allDelCustom,
+                                        preferCloudOnConflict = true
                                     )
                                     CustomSubjectAndAiStore.replaceAllCustomSubjectsFromSync(mergedCustomSubs)
 
                                     val cloudChainLinks = CustomSubjectAndAiStore.parseChainLinksJson(doc.getString("chainLinksJson"))
+                                    val allDelChains = getIdSetPref(KEY_TOMBSTONE_CHAINS)
                                     val mergedLinks = mergeChainLinks(
                                         local = CustomSubjectAndAiStore.getAllChainLinks(),
                                         cloud = cloudChainLinks,
-                                        deletedChainIds = getIdSetPref(KEY_TOMBSTONE_CHAINS),
-                                        validChainIds = validChainIds + cloudChainLinks.keys
+                                        deletedChainIds = allDelChains,
+                                        validChainIds = validChainIds + cloudChainLinks.keys,
+                                        preferCloudOnConflict = true
                                     )
                                     CustomSubjectAndAiStore.replaceAllChainLinksFromSync(mergedLinks)
 
                                     // Merge Batch Exams
+                                    val cloudBatch = BatchExamStore.parseJsonArray(doc.getString("batchExamsJson"))
+                                    val allDelBatch = getIdSetPref(KEY_TOMBSTONE_BATCH_EXAMS)
                                     val mergedBatch = mergeBatchExams(
                                         local = BatchExamStore.getAllExams(),
-                                        cloud = BatchExamStore.parseJsonArray(doc.getString("batchExamsJson")),
-                                        deletedIds = getIdSetPref(KEY_TOMBSTONE_BATCH_EXAMS)
+                                        cloud = cloudBatch,
+                                        deletedIds = allDelBatch
                                     )
                                     BatchExamStore.replaceAllFromSync(mergedBatch)
+
+                                    // If merged state matches incoming cloud doc, record hash so we never echo it back
+                                    val allDelSlices = getIdSetPref(KEY_TOMBSTONE_SLICES)
+                                    val allDelExams = getIdSetPref(KEY_TOMBSTONE_EXAMS)
+                                    if (
+                                        mergedCustomSubs == cloudCustomSubs &&
+                                        mergedLinks == cloudChainLinks &&
+                                        mergedBatch == cloudBatch &&
+                                        allDelChains == cloudDelChains &&
+                                        allDelSlices == cloudDelSlices &&
+                                        allDelExams == cloudDelExams &&
+                                        allDelBatch == cloudDelBatch &&
+                                        allDelCustom == cloudDelCustom
+                                    ) {
+                                        val syncedHash = computeSharedStoresHash(
+                                            BatchExamStore.exportToJsonString(mergedBatch),
+                                            CustomSubjectAndAiStore.exportCustomSubjectsJson(mergedCustomSubs),
+                                            CustomSubjectAndAiStore.exportChainLinksJson(mergedLinks),
+                                            allDelChains.toList().takeLast(MAX_TOMBSTONES),
+                                            allDelSlices.toList().takeLast(MAX_TOMBSTONES),
+                                            allDelExams.toList().takeLast(MAX_TOMBSTONES),
+                                            allDelBatch.toList().takeLast(MAX_TOMBSTONES),
+                                            allDelCustom.toList().takeLast(MAX_TOMBSTONES)
+                                        )
+                                        synchronized(localPrefsLock) {
+                                            syncPrefs.edit().putString(KEY_HASH_SHARED, syncedHash).apply()
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1165,6 +1554,14 @@ class FirebaseSyncManager(
                     }
                 }
             }
+        }
+    }
+
+    private fun handleListenerError(error: FirebaseFirestoreException) {
+        if (isQuotaExceededError(error)) {
+            quotaBackoffUntilMs = System.currentTimeMillis() + QUOTA_BACKOFF_MS
+            _syncErrorMessage.value = "Firebase daily quota reached — saved locally, will auto-sync after reset."
+            _syncStatus.value = SyncStatus.SYNC_ERROR
         }
     }
 
@@ -1207,6 +1604,7 @@ class FirebaseSyncManager(
             } catch (_: Exception) {}
         }
         activeListeners.clear()
+        listeningUid = null
     }
 
     // =========================================================================
@@ -1258,14 +1656,15 @@ class FirebaseSyncManager(
     private fun mergeCustomSubjects(
         local: List<CustomSubject>,
         cloud: List<CustomSubject>,
-        deletedIds: Set<String>
+        deletedIds: Set<String>,
+        preferCloudOnConflict: Boolean = false
     ): List<CustomSubject> {
         val mergedById = linkedMapOf<String, CustomSubject>()
         for (sub in local) {
             if (sub.id !in deletedIds) mergedById[sub.id] = sub
         }
         for (sub in cloud) {
-            if (sub.id !in deletedIds && sub.id !in mergedById) {
+            if (sub.id !in deletedIds && (preferCloudOnConflict || sub.id !in mergedById)) {
                 mergedById[sub.id] = sub
             }
         }
@@ -1276,14 +1675,17 @@ class FirebaseSyncManager(
         local: Map<String, CustomSubjectLink>,
         cloud: Map<String, CustomSubjectLink>,
         deletedChainIds: Set<String>,
-        validChainIds: Set<String>
+        validChainIds: Set<String>,
+        preferCloudOnConflict: Boolean = false
     ): Map<String, CustomSubjectLink> {
         val merged = linkedMapOf<String, CustomSubjectLink>()
         for ((k, v) in local) {
             if (k !in deletedChainIds && k in validChainIds) merged[k] = v
         }
         for ((k, v) in cloud) {
-            if (k !in deletedChainIds && k in validChainIds && k !in merged) merged[k] = v
+            if (k !in deletedChainIds && k in validChainIds && (preferCloudOnConflict || k !in merged)) {
+                merged[k] = v
+            }
         }
         return merged
     }
@@ -1391,6 +1793,98 @@ class FirebaseSyncManager(
             obj.put(k, v)
         }
         syncPrefs.edit().putString(key, obj.toString()).apply()
+    }
+
+    private fun loadStringMap(key: String): MutableMap<String, String> {
+        val raw = syncPrefs.getString(key, null) ?: return mutableMapOf()
+        val map = mutableMapOf<String, String>()
+        try {
+            val obj = JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                map[k] = obj.optString(k, "")
+            }
+        } catch (_: Exception) {}
+        return map
+    }
+
+    private fun saveStringMap(key: String, map: Map<String, String>) {
+        val obj = JSONObject()
+        for ((k, v) in map) {
+            obj.put(k, v)
+        }
+        syncPrefs.edit().putString(key, obj.toString()).apply()
+    }
+
+    private fun clearSyncedBaselineLocked() {
+        syncPrefs.edit()
+            .remove(KEY_SYNCED_UID)
+            .remove(KEY_HASH_CHAINS)
+            .remove(KEY_HASH_SLICES)
+            .remove(KEY_HASH_EXAMS)
+            .remove(KEY_HASH_NEURO)
+            .remove(KEY_HASH_STATS)
+            .remove(KEY_HASH_SHARED)
+            .remove(KEY_CONFIRMED_DEL_CHAINS)
+            .remove(KEY_CONFIRMED_DEL_SLICES)
+            .remove(KEY_CONFIRMED_DEL_EXAMS)
+            .apply()
+    }
+
+    private fun isQuotaExceededError(error: Throwable?): Boolean {
+        var cur = error
+        while (cur != null) {
+            if (cur is FirebaseFirestoreException && cur.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED) {
+                return true
+            }
+            val msg = cur.message.orEmpty()
+            if (msg.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ||
+                msg.contains("Quota exceeded", ignoreCase = true)
+            ) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private fun sha256Short(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(16)
+        for (i in 0 until 8) {
+            sb.append(String.format("%02x", digest[i]))
+        }
+        return sb.toString()
+    }
+
+    private fun StudyTopicChain.contentHash(): String = sha256Short(toString())
+    private fun DailyTaskSlice.contentHash(): String = sha256Short(toString())
+    private fun ExamCountdownEntity.contentHash(): String = sha256Short(toString())
+    private fun NeuroSessionEntity.contentHash(): String = sha256Short(toString())
+    private fun UserStats.contentHash(): String = sha256Short(toString())
+
+    private fun computeSharedStoresHash(
+        batchJson: String,
+        customSubJson: String,
+        chainLinksJson: String,
+        delChains: Collection<String>,
+        delSlices: Collection<String>,
+        delExams: Collection<String>,
+        delBatch: Collection<String>,
+        delCustom: Collection<String>
+    ): String {
+        val combined = buildString {
+            append(batchJson).append('|')
+            append(customSubJson).append('|')
+            append(chainLinksJson).append('|')
+            append(delChains.sorted().joinToString(",")).append('|')
+            append(delSlices.sorted().joinToString(",")).append('|')
+            append(delExams.sorted().joinToString(",")).append('|')
+            append(delBatch.sorted().joinToString(",")).append('|')
+            append(delCustom.sorted().joinToString(","))
+        }
+        return sha256Short(combined)
     }
 
     // =========================================================================
